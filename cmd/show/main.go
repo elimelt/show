@@ -44,6 +44,23 @@ type streamServer struct {
 	doneCh  chan struct{}
 }
 
+type inputTarget struct {
+	mu sync.RWMutex
+	w  io.Writer
+}
+
+func (t *inputTarget) Set(w io.Writer) {
+	t.mu.Lock()
+	t.w = w
+	t.mu.Unlock()
+}
+
+func (t *inputTarget) Get() io.Writer {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	return t.w
+}
+
 func newStreamServer(maxHistory int) *streamServer {
 	return &streamServer{
 		maxHist: maxHistory,
@@ -56,24 +73,29 @@ func (s *streamServer) append(chunk []byte) {
 	if len(chunk) == 0 {
 		return
 	}
+	cpy := make([]byte, len(chunk))
+	copy(cpy, chunk)
+
 	s.mu.Lock()
-	s.history = append(s.history, chunk...)
 	s.total += int64(len(chunk))
-	if s.maxHist > 0 && len(s.history) > s.maxHist {
-		drop := len(s.history) - s.maxHist
-		if drop < len(s.history) {
-			newHist := make([]byte, s.maxHist)
-			copy(newHist, s.history[drop:])
-			s.history = newHist
-			s.base += int64(drop)
-		} else {
-			s.base += int64(len(s.history))
-			s.history = s.history[:0]
+	if s.maxHist > 0 && len(chunk) >= s.maxHist {
+		s.history = append(s.history[:0], chunk[len(chunk)-s.maxHist:]...)
+		s.base = s.total - int64(s.maxHist)
+	} else {
+		s.history = append(s.history, chunk...)
+		if s.maxHist > 0 && len(s.history) > s.maxHist {
+			drop := len(s.history) - s.maxHist
+			if drop < len(s.history) {
+				copy(s.history, s.history[drop:])
+				s.history = s.history[:s.maxHist]
+				s.base += int64(drop)
+			} else {
+				s.base += int64(len(s.history))
+				s.history = s.history[:0]
+			}
 		}
 	}
 	off := s.total
-	cpy := make([]byte, len(chunk))
-	copy(cpy, chunk)
 	dests := make([]chan event, 0, len(s.clients))
 	for ch := range s.clients {
 		dests = append(dests, ch)
@@ -158,7 +180,7 @@ type ptySession struct {
 	in   *lockedWriter
 }
 
-func newHandler(srv *streamServer, title string, allowInput *bool, input *io.Writer) http.Handler {
+func newHandler(srv *streamServer, title string, allowInput *bool, input *inputTarget) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
@@ -166,7 +188,7 @@ func newHandler(srv *streamServer, title string, allowInput *bool, input *io.Wri
 		html := strings.ReplaceAll(indexHTML, "{{TITLE}}", htmlEscape(title))
 		enabled := "false"
 		if allowInput != nil && *allowInput && input != nil {
-			if *input != nil {
+			if input.Get() != nil {
 				enabled = "true"
 			}
 		}
@@ -174,13 +196,18 @@ func newHandler(srv *streamServer, title string, allowInput *bool, input *io.Wri
 		_, _ = w.Write([]byte(html))
 	})
 	mux.HandleFunc("/input", func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodPost || allowInput == nil || !*allowInput || input == nil || *input == nil {
+		if r.Method != http.MethodPost || allowInput == nil || !*allowInput || input == nil {
 			http.NotFound(w, r)
 			return
 		}
-        b, _ := io.ReadAll(io.LimitReader(r.Body, 4096))
+		target := input.Get()
+		if target == nil {
+			http.NotFound(w, r)
+			return
+		}
+		b, _ := io.ReadAll(io.LimitReader(r.Body, 4096))
 		if len(b) > 0 {
-			_, _ = (*input).Write(b)
+			_, _ = target.Write(b)
 		}
 		w.WriteHeader(http.StatusNoContent)
 	})
@@ -295,8 +322,8 @@ func main() {
 	}
 	srv := newStreamServer(maxHist)
 
-	var input io.Writer
-	server := &http.Server{Addr: addr, Handler: newHandler(srv, *title, allowInput, &input), ReadHeaderTimeout: 5 * time.Second}
+	input := &inputTarget{}
+	server := &http.Server{Addr: addr, Handler: newHandler(srv, *title, allowInput, input), ReadHeaderTimeout: 5 * time.Second}
 	srvErr := make(chan error, 1)
 	// Listen on requested address; if it's loopback IPv4, also try loopback IPv6.
 	var listeners []net.Listener
@@ -316,7 +343,10 @@ func main() {
 		for _, l := range listeners {
 			go func(li net.Listener) {
 				if err := server.Serve(li); err != nil && err != http.ErrServerClosed {
-					srvErr <- err
+					select {
+					case srvErr <- err:
+					default:
+					}
 				}
 			}(l)
 		}
@@ -333,7 +363,7 @@ func main() {
 		if err != nil {
 			log.Fatalf("pty: %v", err)
 		}
-		input = sess.in
+		input.Set(sess.in)
 	} else {
 		go func() {
 			reader := bufio.NewReader(os.Stdin)
@@ -393,9 +423,15 @@ func startPTY(srv *streamServer, args []string) (*ptySession, error) {
 		ch := make(chan os.Signal, 1)
 		signal.Notify(ch, syscall.SIGWINCH)
 		go func() {
-			for range ch {
-				if w, h, err := term.GetSize(int(os.Stdout.Fd())); err == nil {
-					_ = pty.Setsize(f, &pty.Winsize{Cols: uint16(w), Rows: uint16(h)})
+			for {
+				select {
+				case <-s.done:
+					signal.Stop(ch)
+					return
+				case <-ch:
+					if w, h, err := term.GetSize(int(os.Stdout.Fd())); err == nil {
+						_ = pty.Setsize(f, &pty.Winsize{Cols: uint16(w), Rows: uint16(h)})
+					}
 				}
 			}
 		}()

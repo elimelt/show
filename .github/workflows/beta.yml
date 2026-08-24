@@ -1,0 +1,83 @@
+name: Beta release
+
+on:
+  workflow_run:
+    workflows: [CI]
+    branches: [main]
+    types: [completed]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: beta-release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Publish beta
+    if: >-
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.event == 'push'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Choose beta version
+        id: version
+        shell: bash
+        env:
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          set -euo pipefail
+          latest_stable="$(git tag --list 'v*' --sort=-version:refname | awk '/^v[0-9]+\.[0-9]+\.[0-9]+$/ { print; exit }')"
+          if [[ -z "$latest_stable" ]]; then
+            next_version="v0.1.0"
+          elif [[ "$latest_stable" =~ ^v([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]; then
+            next_version="v${BASH_REMATCH[1]}.${BASH_REMATCH[2]}.$((BASH_REMATCH[3] + 1))"
+          else
+            echo "Unable to parse latest stable tag: $latest_stable" >&2
+            exit 1
+          fi
+          short_sha="${HEAD_SHA:0:12}"
+          existing_tag="$(git tag --list "v*-beta.*.g${short_sha}" | head -n 1)"
+          if [[ -n "$existing_tag" ]]; then
+            tag="$existing_tag"
+          else
+            tag="${next_version}-beta.${GITHUB_RUN_NUMBER}.g${short_sha}"
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "Publishing $tag from $HEAD_SHA"
+      - name: Package
+        run: ./scripts/package-release.sh "${{ steps.version.outputs.tag }}"
+      - name: Publish prerelease
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          set -euo pipefail
+          state="$(gh release view "$TAG" --json isDraft --jq '.isDraft' 2>/dev/null || true)"
+          if [[ "$state" == "false" ]]; then
+            echo "Release $TAG is already published."
+            exit 0
+          fi
+          if [[ -z "$state" ]]; then
+            gh release create "$TAG" \
+              --draft \
+              --generate-notes \
+              --latest=false \
+              --prerelease \
+              --target "$HEAD_SHA" \
+              --title "$TAG"
+          fi
+          gh release upload "$TAG" dist/*.tar.gz dist/checksums.txt --clobber
+          gh release edit "$TAG" --draft=false --latest=false --prerelease

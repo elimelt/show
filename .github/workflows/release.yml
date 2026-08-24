@@ -1,57 +1,102 @@
-name: release
+name: Stable release
 
 on:
   push:
     tags:
-      - 'v*'
+      - 'v[0-9]*.[0-9]*.[0-9]*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Stable version (for example, v0.2.0)
+        required: true
+        type: string
+      ref:
+        description: Commit, branch, or beta tag to release
+        required: true
+        default: main
+        type: string
 
 permissions:
-  contents: write
+  contents: read
+
+concurrency:
+  group: stable-release-${{ github.ref }}-${{ inputs.version }}
+  cancel-in-progress: false
 
 jobs:
-  build:
-    runs-on: ubuntu-latest
-    strategy:
-      matrix:
-        goos: [linux, darwin]
-        goarch: [amd64, arm64]
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
-        with:
-          go-version: stable
-      - name: Build
-        env:
-          CGO_ENABLED: '0'
-          GOOS: ${{ matrix.goos }}
-          GOARCH: ${{ matrix.goarch }}
-        run: |
-          VERSION="${GITHUB_REF_NAME}"
-          APP=show
-          OUTDIR=dist/${APP}_${VERSION}_${GOOS}_${GOARCH}
-          mkdir -p "${OUTDIR}/share/man/man1"
-          go build -trimpath -ldflags "-s -w -X main.version=${VERSION}" -o "${OUTDIR}/${APP}" ./cmd/show
-          cp man/show.1 "${OUTDIR}/share/man/man1/show.1"
-          tar -C dist -czf "dist/${APP}_${VERSION}_${GOOS}_${GOARCH}.tar.gz" "${APP}_${VERSION}_${GOOS}_${GOARCH}"
-      - uses: actions/upload-artifact@v4
-        with:
-          name: dist-${{ matrix.goos }}-${{ matrix.goarch }}
-          path: dist/*.tar.gz
+  ci:
+    name: CI
+    uses: ./.github/workflows/ci.yml
+    with:
+      ref: ${{ github.event_name == 'workflow_dispatch' && inputs.ref || github.sha }}
+    permissions:
+      contents: read
 
   release:
+    name: Publish stable release
+    needs: ci
     runs-on: ubuntu-latest
-    needs: build
+    permissions:
+      contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@v7
         with:
-          pattern: dist-*
-          path: dist
-          merge-multiple: true
-      - name: Create GitHub Release
-        uses: softprops/action-gh-release@v2
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.ref || github.ref }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-go@v7
         with:
-          files: dist/*.tar.gz
-          draft: false
-          prerelease: false
+          go-version-file: go.mod
+          cache: true
+      - name: Validate release
+        id: release
+        shell: bash
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REQUESTED_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_EVENT_NAME" == "workflow_dispatch" ]]; then
+            tag="$REQUESTED_VERSION"
+          else
+            tag="$GITHUB_REF_NAME"
+          fi
+          if [[ ! "$tag" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "Stable versions must match vMAJOR.MINOR.PATCH; got $tag" >&2
+            exit 1
+          fi
+          target="$(git rev-parse HEAD)"
+          if git rev-parse --verify --quiet "refs/tags/${tag}^{commit}" >/dev/null; then
+            tag_target="$(git rev-list -n 1 "$tag")"
+            if [[ "$tag_target" != "$target" ]]; then
+              echo "Tag $tag points to $tag_target, not selected commit $target" >&2
+              exit 1
+            fi
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "target=$target" >> "$GITHUB_OUTPUT"
+      - name: Package
+        run: ./scripts/package-release.sh "${{ steps.release.outputs.tag }}"
+      - name: Publish release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.release.outputs.tag }}
+          TARGET: ${{ steps.release.outputs.target }}
+        run: |
+          set -euo pipefail
+          state="$(gh release view "$TAG" --json isDraft --jq '.isDraft' 2>/dev/null || true)"
+          if [[ "$state" == "false" ]]; then
+            echo "Release $TAG is already published."
+            exit 0
+          fi
+          if [[ -z "$state" ]]; then
+            args=("$TAG" --draft --generate-notes --latest --title "$TAG")
+            if git rev-parse --verify --quiet "refs/tags/${TAG}^{commit}" >/dev/null; then
+              args+=(--verify-tag)
+            else
+              args+=(--target "$TARGET")
+            fi
+            gh release create "${args[@]}"
+          fi
+          gh release upload "$TAG" dist/*.tar.gz dist/checksums.txt --clobber
+          gh release edit "$TAG" --draft=false --latest --prerelease=false

@@ -35,6 +35,28 @@ fi
 tmp=$(mktemp -d 2>/dev/null || mktemp -d -t show)
 trap 'rm -rf "$tmp"' EXIT
 
+verify_archive() {
+  local archive="$1" ver="$2"
+  local checksums="$tmp/checksums.txt"
+  local expected actual
+
+  if ! curl -fsSL "https://github.com/$REPO/releases/download/${ver}/checksums.txt" -o "$checksums"; then
+    echo "warning: checksums are unavailable for ${ver}; skipping verification" >&2
+    return 0
+  fi
+  expected=$(awk -v name="$(basename "$archive")" '$2 == name || $2 == "*" name { print $1; exit }' "$checksums")
+  [ -n "$expected" ] || { echo "error: checksum not found for $(basename "$archive")" >&2; return 1; }
+  if command -v sha256sum >/dev/null 2>&1; then
+    actual=$(sha256sum "$archive" | awk '{print $1}')
+  elif command -v shasum >/dev/null 2>&1; then
+    actual=$(shasum -a 256 "$archive" | awk '{print $1}')
+  else
+    echo "warning: sha256sum or shasum is required to verify the download" >&2
+    return 0
+  fi
+  [ "$actual" = "$expected" ] || { echo "error: checksum verification failed" >&2; return 1; }
+}
+
 fetch_and_install() {
   local ver="$1" os="$2" arch="$3"; shift || true
   local name_with_v="${APP}_${ver}_${os}_${arch}.tar.gz"
@@ -45,8 +67,10 @@ fetch_and_install() {
   echo "Fetching ${ver} for ${os}/${arch}..."
   if ! curl -fL "$url1" -o "$tmp/$name_with_v"; then
     curl -fL "$url2" -o "$tmp/$name_no_v" || return 1
+    verify_archive "$tmp/$name_no_v" "$ver" || return 1
     tar -xzf "$tmp/$name_no_v" -C "$tmp"
   else
+    verify_archive "$tmp/$name_with_v" "$ver" || return 1
     tar -xzf "$tmp/$name_with_v" -C "$tmp"
   fi
 

@@ -4,6 +4,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/base64"
 	"io"
 	"net/http"
@@ -77,13 +78,21 @@ func base64NewDecoder(s string) io.Reader {
 	return base64.NewDecoder(base64.StdEncoding, strings.NewReader(s))
 }
 
+func newTestHandler(srv *streamServer, enable *bool, input *inputTarget) http.Handler {
+	if enable == nil {
+		enable = new(bool)
+	}
+	if input == nil {
+		input = &inputTarget{}
+	}
+	return newHandler(srv, "test", enable, input)
+}
+
 func TestBacklogReplay(t *testing.T) {
 	srv := newStreamServer(1 << 20)
 	expect := []byte("hello world\n")
 	srv.append(expect)
-    var in io.Writer
-    enable := new(bool)
-    ts := httptest.NewServer(newHandler(srv, "test", enable, &in))
+	ts := httptest.NewServer(newTestHandler(srv, nil, nil))
 	defer ts.Close()
 	client := &http.Client{Timeout: 5 * time.Second}
 	got, done := readSSEChunks(t, client, ts.URL+"/stream", "", len(expect))
@@ -99,9 +108,7 @@ func TestResumeAfterID(t *testing.T) {
 	srv := newStreamServer(1 << 20)
 	srv.append([]byte("abc"))
 	srv.append([]byte("def"))
-    var in io.Writer
-    enable := new(bool)
-    ts := httptest.NewServer(newHandler(srv, "test", enable, &in))
+	ts := httptest.NewServer(newTestHandler(srv, nil, nil))
 	defer ts.Close()
 	client := &http.Client{Timeout: 5 * time.Second}
 	got, _ := readSSEChunks(t, client, ts.URL+"/stream", "3", 3)
@@ -113,9 +120,7 @@ func TestResumeAfterID(t *testing.T) {
 func TestRingBufferClamp(t *testing.T) {
 	srv := newStreamServer(5)
 	srv.append([]byte("1234567890"))
-    var in io.Writer
-    enable := new(bool)
-    ts := httptest.NewServer(newHandler(srv, "test", enable, &in))
+	ts := httptest.NewServer(newTestHandler(srv, nil, nil))
 	defer ts.Close()
 	client := &http.Client{Timeout: 5 * time.Second}
 	got, _ := readSSEChunks(t, client, ts.URL+"/stream", "3", 5)
@@ -128,13 +133,73 @@ func TestDoneOnConnect(t *testing.T) {
 	srv := newStreamServer(1 << 20)
 	srv.append([]byte("hi"))
 	srv.finish()
-    var in io.Writer
-    enable := new(bool)
-    ts := httptest.NewServer(newHandler(srv, "test", enable, &in))
+	ts := httptest.NewServer(newTestHandler(srv, nil, nil))
 	defer ts.Close()
 	client := &http.Client{Timeout: 5 * time.Second}
 	got, done := readSSEChunks(t, client, ts.URL+"/stream", "", 0)
 	if string(got) != "hi" || !done {
 		t.Fatalf("done/backlog mismatch: got %q done=%v", string(got), done)
+	}
+}
+
+func TestHistoryKeepsExactLimit(t *testing.T) {
+	srv := newStreamServer(5)
+	srv.append([]byte("123"))
+	srv.append([]byte("456"))
+
+	srv.mu.RLock()
+	defer srv.mu.RUnlock()
+	if string(srv.history) != "23456" {
+		t.Fatalf("history mismatch: got %q want %q", string(srv.history), "23456")
+	}
+	if srv.base != 1 {
+		t.Fatalf("base mismatch: got %d want 1", srv.base)
+	}
+}
+
+func TestHistoryLargeChunkKeepsSuffix(t *testing.T) {
+	srv := newStreamServer(5)
+	srv.append([]byte("old"))
+	srv.append([]byte("1234567890"))
+
+	srv.mu.RLock()
+	defer srv.mu.RUnlock()
+	if string(srv.history) != "67890" {
+		t.Fatalf("history mismatch: got %q want %q", string(srv.history), "67890")
+	}
+	if srv.base != 8 {
+		t.Fatalf("base mismatch: got %d want 8", srv.base)
+	}
+}
+
+func TestInputHandlerWritesConfiguredTarget(t *testing.T) {
+	srv := newStreamServer(1 << 20)
+	input := &inputTarget{}
+	enable := true
+	var buf bytes.Buffer
+	input.Set(&buf)
+
+	req := httptest.NewRequest(http.MethodPost, "/input", strings.NewReader("abc"))
+	rr := httptest.NewRecorder()
+	newTestHandler(srv, &enable, input).ServeHTTP(rr, req)
+
+	if rr.Code != http.StatusNoContent {
+		t.Fatalf("status mismatch: got %d want %d", rr.Code, http.StatusNoContent)
+	}
+	if buf.String() != "abc" {
+		t.Fatalf("input mismatch: got %q want %q", buf.String(), "abc")
+	}
+}
+
+func TestInputHandlerNotFoundWithoutTarget(t *testing.T) {
+	srv := newStreamServer(1 << 20)
+	enable := true
+
+	req := httptest.NewRequest(http.MethodPost, "/input", strings.NewReader("abc"))
+	rr := httptest.NewRecorder()
+	newTestHandler(srv, &enable, nil).ServeHTTP(rr, req)
+
+	if rr.Code != http.StatusNotFound {
+		t.Fatalf("status mismatch: got %d want %d", rr.Code, http.StatusNotFound)
 	}
 }
